@@ -18,6 +18,10 @@ Open http://localhost:8790 in Chrome. Phones need an https address for the micro
 cloudflared tunnel --url http://localhost:8790
 ```
 
+## Put it online
+
+Import this repository at https://vercel.com/new and click Deploy. No settings are needed. Every push to `main` updates the site.
+
 ## Perform it
 
 1. Turn the volume all the way down.

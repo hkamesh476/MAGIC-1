@@ -1,5 +1,6 @@
 """Song trick server: serves the phone page and turns spoken words into a song."""
 import re
+from functools import lru_cache
 from itertools import chain, zip_longest
 
 from flask import Flask, jsonify, request
@@ -7,8 +8,14 @@ from ytmusicapi import YTMusic
 
 START_AT = 60  # seconds into the song, so it seems to have been playing all along
 
-app = Flask(__name__, static_folder="static", static_url_path="")
-yt = YTMusic()
+# Vercel serves public/ itself; Flask serves it when run on a PC.
+app = Flask(__name__, static_folder="public", static_url_path="")
+
+
+@lru_cache(maxsize=1)
+def music():
+    return YTMusic()
+
 
 # "um, my favorite song is Yellow by Coldplay" -> "Yellow by Coldplay"
 LEAD_IN = re.compile(
@@ -42,6 +49,7 @@ def find():
     if not query:
         return jsonify(error="Nothing heard"), 400
     try:
+        yt = music()
         songs = yt.search(query, filter="songs", limit=5)[:4]
         videos = yt.search(query, filter="videos", limit=5)[:4]
     except Exception:
