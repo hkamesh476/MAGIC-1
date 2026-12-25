@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="theme-color" content="#000000">
+<title>Music</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100dvh; background: #000; color: #f2f2f2;
+         font: 17px/1.45 system-ui, sans-serif; }
+  main { max-width: 480px; margin: auto; padding: 20px 20px 40px; }
+  #frame { aspect-ratio: 16/9; background: #161616; }
+  #frame iframe { width: 100%; height: 100%; display: block; border: 0; }
+  h1 { font-size: 24px; line-height: 1.2; margin: 24px 0 4px; overflow-wrap: anywhere; }
+  #artist { margin: 0; color: #a8a8a8; }
+  ol { padding-left: 22px; margin: 24px 0; }
+  li { margin-bottom: 14px; }
+  button { font: inherit; font-weight: 600; color: #000; background: #f2f2f2; border: 0;
+           border-radius: 8px; min-height: 48px; padding: 0 18px; }
+  #startResult { color: #a8a8a8; margin: 8px 0 0; }
+  #curtain { position: fixed; inset: 0; background: #000; touch-action: manipulation;
+             user-select: none; -webkit-user-select: none; }
+  /* Magician's signal, bottom left corner */
+  #dot { position: absolute; left: 14px; bottom: 14px; width: 6px; height: 6px;
+         border-radius: 50%; background: #333; }
+  #dot.listening { background: #2f6fd6; }
+  #dot.searching { background: #b08a1e; }
+  #dot.problem { background: #b3362b; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <div id="frame"><div id="player"></div></div>
+
+  <section id="setup">
+    <h1>Before the show</h1>
+    <ol>
+      <li>Turn the phone volume all the way down.</li>
+      <li>Press Start and allow the microphone. The screen goes black, and the phone hears the song and plays it by itself.<br>
+        <button id="start" disabled>Start</button>
+        <p id="startResult" role="status"></p></li>
+    </ol>
+  </section>
+
+  <section id="now" hidden>
+    <h1 id="title"></h1>
+    <p id="artist"></p>
+  </section>
+</main>
+
+<div id="curtain" hidden><div id="dot"></div></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const COVER = 'M7lc1UVf-VE';       // plays silently until the real song is known
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+let player, phase = 'setup';       // setup, listening, searching, loading, playing
+let matches = [], pick = 0, watchdog, stopEars = () => {}, awaiting = false;
+
+function signal(name) { $('dot').className = name; }
+// Prints each step in the server window, to see where a run stopped.
+const pageId = Math.random().toString(36).slice(2, 6);
+function note(step) { navigator.sendBeacon('/api/log', pageId + ' ' + step); }
+
+function onYouTubeIframeAPIReady() {
+  player = new YT.Player('player', {
+    width: '100%', height: '100%', videoId: COVER,
+    playerVars: { playsinline: 1, rel: 0 },
+    events: { onReady: () => { $('start').disabled = false; }, onStateChange, onError: e => { note('player error ' + e.data); if (phase === 'loading') nextMatch(); } }
+  });
+}
+
+function onStateChange(e) {
+  if (e.data === YT.PlayerState.ENDED && ['listening', 'searching'].includes(phase)) {
+    player.playVideo();
+  }
+  note('player state ' + e.data + ' while ' + phase);
+  if (e.data !== YT.PlayerState.PLAYING) return;
+  if (phase === 'setup') {
+    clearTimeout(watchdog);
+    player.setVolume(0);
+    $('setup').hidden = true;
+    $('curtain').hidden = false;
+    waitForSong(false);
+    navigator.wakeLock?.request('screen').catch(() => {});
+  } else if (phase === 'loading' && player.getVideoData().video_id === matches[pick].id) {
+    clearTimeout(watchdog);
+    phase = 'playing';
+    $('title').textContent = matches[pick].title;
+    $('artist').textContent = matches[pick].artist;
+    $('now').hidden = false;
+    $('curtain').hidden = true;
+  }
+}
+
+// Keeps the microphone open and reports every finished phrase. Browsers stop
+// listening after a silence, so start again each time. Returns a stop function.
+function openEars(onPhrase, onFail) {
+  if (!Recognition) { onFail('This browser cannot listen. Use Chrome or Safari.'); return () => {}; }
+  let open = true, partial = '', fatal = '';
+  const rec = new Recognition();
+  rec.lang = 'en-US';
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.onresult = e => {
+    for (let i = e.resultIndex; i < e.results.length && open; i++) {
+      const text = e.results[i][0].transcript.trim();
+      partial = e.results[i].isFinal ? '' : text;
+      if (e.results[i].isFinal && text) onPhrase(text);
+    }
+  };
+  rec.onstart = () => note('microphone on');
+  rec.onerror = e => {
+    note('microphone error ' + e.error);
+    if (['not-allowed', 'service-not-allowed', 'audio-capture'].includes(e.error)) fatal = e.error;
+  };
+  rec.onend = () => {
+    if (open && partial) { const text = partial; partial = ''; onPhrase(text); }
+    if (!open) return;
+    if (fatal) { open = false; onFail('Microphone is blocked here. Open this page in Chrome or Edge and allow the microphone.'); return; }
+    setTimeout(() => { if (open) try { rec.start(); } catch {} }, 150);
+  };
+  try { rec.start(); } catch (err) { open = false; onFail(err.message); }
+  return () => { open = false; try { rec.abort(); } catch {} };
+}
+
+// Decides whether a phrase holds the song. Returns the song words, or ''.
+// Patter is ignored until the cue "say it out loud" or "my favorite song is".
+function songIn(phrase) {
+  let text = phrase;
+  const cue = /^.*?\b(?:say|tell|shout|read|announce)\b.*?\b(?:(?:out|nice and) loud|aloud)\b/i.exec(text)
+    || /^.*?\bmy favou?rite song(?: is|'s|\u2019s)(?=\s|$)/i.exec(text);
+  if (cue) {
+    if (/\b(?:don['\u2019]?t|do not|not|never|without)\b/i.test(cue[0])) return '';
+    awaiting = true;
+    text = text.slice(cue[0].length);
+  }
+  if (!awaiting) return '';
+  text = text.replace(/^[\s,.!?]+/, '')
+    .replace(/^(?:please|(?:right )?now(?! by\b)|(?:for|to) (?:everyone|everybody|us|me|all of us|the (?:audience|crowd|room)))\b[\s,.!?]*/i, '');
+  if (/^(?:um+|uh+|ok|okay|sure|yes|yeah|alright|all right|go ahead|please|(?:right )?now)?[\s.!?]*$/i.test(text)) return '';
+  return text;
+}
+
+async function findSong(words) {
+  const res = await fetch('/api/find?q=' + encodeURIComponent(words));
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error);
+  if (!data.matches.length) throw new Error('No song found.');
+  return data.matches;
+}
+
+function waitForSong(cueGiven) {
+  stopEars();
+  phase = 'listening';
+  awaiting = cueGiven;
+  signal(cueGiven ? 'listening' : '');
+  stopEars = openEars(phrase => {
+    const song = songIn(phrase);
+    if (song) searchAndPlay(song);
+    else if (awaiting) signal('listening');
+    else if (/\sby\s+\S/i.test(phrase)) playIfSong(phrase);
+  }, message => {
+    // No microphone, no trick: go back to the setup page and say why.
+    phase = 'setup';
+    player.pauseVideo();
+    $('curtain').hidden = true;
+    $('setup').hidden = false;
+    $('startResult').textContent = message;
+  });
+}
+
+// Missed cue: "Thunder by Imagine Dragons" is still clearly a song, as long as
+// the search returns that same title and artist.
+async function playIfSong(phrase) {
+  const plain = t => ' ' + t.toLowerCase().replace(/\(.*?\)/g, '').replace(/['\u2019]/g, '')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ').trim() + ' ';
+  let found;
+  try { found = await findSong(phrase); } catch { return; }
+  const said = plain(phrase);
+  const i = found.findIndex(m => plain(m.title).trim() && m.artist
+    && said.includes(plain(m.title).trimEnd() + ' by ' + plain(m.artist.split(',')[0]).trimStart()));
+  if (i < 0 || phase !== 'listening') return;
+  stopEars();
+  matches = found.slice(i);
+  pick = 0;
+  playPick();
+}
+
+async function searchAndPlay(words) {
+  stopEars();
+  phase = 'searching'; signal('searching');
+  try {
+    matches = await findSong(words);
+    pick = 0;
+    playPick();
+  } catch (err) {
+    console.warn(err.message);
+    retry();
+  }
+}
+
+// Failed: listen for the song again, with the red dot showing.
+function retry() {
+  clearTimeout(watchdog);
+  waitForSong(true);
+  signal('problem');
+}
+
+function playPick() {
+  phase = 'loading'; signal('searching');
+  note('loading ' + matches[pick].title);
+  player.unMute();
+  player.setVolume(100);
+  player.loadVideoById({ videoId: matches[pick].id, startSeconds: matches[pick].start });
+  clearTimeout(watchdog);
+  // Still not playing: the phone probably wants one more tap.
+  watchdog = setTimeout(() => { note('song did not start'); signal('problem'); }, 6000);
+}
+
+function nextMatch() {
+  if (pick + 1 < matches.length) { pick++; playPick(); }
+  else retry();
+}
+
+// Backup only: a tap skips the spoken cue, or nudges a song that will not start.
+$('curtain').addEventListener('click', () => {
+  if (phase === 'listening') waitForSong(true);
+  else if (phase === 'loading') player.playVideo();
+});
+
+$('start').addEventListener('click', () => {
+  note('start pressed');
+  stopEars();
+  $('startResult').textContent = 'Starting.';
+  player.playVideo();
+  clearTimeout(watchdog);
+  watchdog = setTimeout(() => {
+    $('startResult').textContent = 'Your phone blocked it. Press play on the video above instead.';
+  }, 4000);
+});
+
+</script>
+<script src="https://www.youtube.com/iframe_api"></script>
+</body>
+</html>
